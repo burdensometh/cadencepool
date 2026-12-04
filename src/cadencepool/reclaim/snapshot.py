@@ -7,7 +7,7 @@ from typing import Any
 from ..budget import BudgetPolicy, ErrorCertificate
 from ..budget.policy import BudgetDecision, BudgetResult
 from ..codec import EncodedTensor
-from ..errors import SnapshotError
+from ..errors import CadencePoolError, SnapshotError
 from .pool import ActivationPool, SavedActivation
 
 
@@ -29,6 +29,7 @@ class SnapshotCodec:
                     "decisions": [item.to_dict() for item in saved.decisions],
                 }
             )
+        fanouts = [merge.to_dict() for merge in pool.fanout_merges()]
         document = {
             "format": "cadencepool-snapshot",
             "version": cls.CURRENT_VERSION,
@@ -40,6 +41,7 @@ class SnapshotCodec:
                 "refinement_rounds": pool.codec.config.refinement_rounds,
             },
             "activations": activations,
+            "fanouts": fanouts,
         }
         Path(path).write_text(json.dumps(document, indent=2, sort_keys=True, allow_nan=True) + "\n", encoding="utf-8")
 
@@ -117,7 +119,7 @@ class SnapshotCodec:
         version = int(document.get("version", 0))
         if version == 1:
             return cls._load_v1(document)
-        if version != cls.CURRENT_VERSION:
+        if version not in (cls.CURRENT_VERSION, 3):
             raise SnapshotError(f"unsupported snapshot version {version}")
         from ..codec import BlockCodec, CodecConfig
 
@@ -138,5 +140,25 @@ class SnapshotCodec:
                 pool, str(item["activation_id"]), encoded, str(item["microbatch"]),
                 decisions, int(item.get("storage_generation", 0)),
             )
+        cls._restore_fanouts(pool, document)
         return pool
+
+    @classmethod
+    def _restore_fanouts(cls, pool: ActivationPool, document: dict[str, Any]) -> None:
+        """Restore fan-out merge ledgers (and their per-position provenance)."""
+        raw_list = document.get("fanouts")
+        if raw_list is None:
+            raw_list = document.get("fanout", document.get("merges", []))
+        if isinstance(raw_list, dict):
+            raw_list = [raw_list]
+        if not raw_list:
+            return
+        from ..fanout.core import FanoutMerge
+
+        for raw in raw_list:
+            try:
+                merge = FanoutMerge.from_dict(raw)
+            except (KeyError, TypeError, ValueError, CadencePoolError) as exc:
+                raise SnapshotError(f"cannot restore fanout merge: {exc}") from exc
+            pool.register_fanout(merge, replace=True)
 

@@ -44,3 +44,29 @@ class TrainingSession:
         with self.pool.lease(activation_id) as tensor:
             return tensor.clone_contiguous()
 
+    def fanout_view(
+        self,
+        base: Tensor,
+        view: Tensor | None = None,
+        *,
+        microbatch: str = "fanout-shared",
+        merge_id: str | None = None,
+        save_shared_view: bool = True,
+    ):
+        """Create a :class:`~cadencepool.fanout.FanoutCoordinator` on this pool.
+
+        One forward's shared view can then be handed to multiple successors;
+        their real gradients are layout-scattered into the base and merged
+        with idempotent delivery and per-position provenance.
+        """
+        from ..fanout.coordinator import FanoutCoordinator
+
+        return FanoutCoordinator(
+            base,
+            view,
+            pool=self.pool,
+            microbatch=microbatch,
+            merge_id=merge_id,
+            save_shared_view=save_shared_view,
+        )
+

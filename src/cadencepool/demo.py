@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .budget import BudgetPolicy
 from .codec import BlockCodec, CodecConfig
+from .fanout.scenario import run_fanout_scenario
 from .reclaim import ActivationPool, SnapshotCodec
 from .reference import compare_gradients, reference_linear_relu_sum
 from .tensor import Tensor
@@ -61,6 +62,7 @@ def run_demo() -> dict[str, object]:
         SnapshotCodec.dump(pool, snapshot)
         restored = SnapshotCodec.load(snapshot)
         restored_count = len(restored.active_activation_ids())
+        fanout_report = run_fanout_scenario(Path(directory) / "fanout-pool.json")
 
     report = {
         "compress_run": {
@@ -84,6 +86,7 @@ def run_demo() -> dict[str, object]:
             "decode_count": multi.metrics.decode_count,
         },
         "snapshot": {"restored_activations": restored_count},
+        "fanout_two_successors": fanout_report,
     }
     return report
 

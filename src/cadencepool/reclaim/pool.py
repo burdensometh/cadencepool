@@ -73,10 +73,71 @@ class ActivationPool:
         self._blocks: dict[str, BlockRecord] = {}
         self._activations: dict[str, SavedActivation] = {}
         self._microbatches: dict[str, set[str]] = {}
+        from ..fanout.core import FanoutRegistry
+
+        self._fanouts = FanoutRegistry()
         self._lock = RLock()
         self._ids = count(1)
         self.metrics = PoolMetrics()
         self.fault_hook: Callable[[str], None] | None = None
+
+    @property
+    def fanouts(self):
+        """Registry of fan-out merge ledgers attached to this pool."""
+        return self._fanouts
+
+    @property
+    def fanout_registry(self):
+        return self._fanouts
+
+    # ----------------------------------------------------------- fan-out ledger
+    def register_fanout(self, merge: object, *, replace: bool = False) -> object:
+        """Attach a :class:`~cadencepool.fanout.FanoutMerge` to this pool.
+
+        Registered merges are included in snapshots and restored by
+        :meth:`SnapshotCodec.load`, so provenance survives reopen.
+        """
+        return self._fanouts.register(merge, replace=replace)  # type: ignore[attr-defined]
+
+    def create_fanout(
+        self,
+        view: Tensor | None = None,
+        base: Tensor | None = None,
+        *,
+        merge_id: str | None = None,
+        **kwargs: object,
+    ) -> object:
+        from ..fanout.core import FanoutMerge
+
+        merge = FanoutMerge(view=view, base=base, merge_id=merge_id, **kwargs)  # type: ignore[arg-type]
+        return self.register_fanout(merge)
+
+    def fanout(self, view: Tensor | None = None, base: Tensor | None = None, **kwargs: object) -> object:
+        """Alias for :meth:`create_fanout`."""
+        return self.create_fanout(view, base, **kwargs)
+
+    def get_fanout(self, merge_id: str) -> object:
+        return self._fanouts.get(str(merge_id))  # type: ignore[attr-defined]
+
+    def fanout_merges(self) -> tuple[object, ...]:
+        return self._fanouts.all()  # type: ignore[attr-defined]
+
+    def fanout_ids(self) -> tuple[str, ...]:
+        return self._fanouts.ids()  # type: ignore[attr-defined]
+
+    def fanout_provenance(self, merge_id: str, physical_index: int) -> tuple[str, ...]:
+        return self.get_fanout(merge_id).provenance_at(physical_index)  # type: ignore[attr-defined]
+
+    def fanout_report(self) -> dict[str, object]:
+        report: dict[str, object] = {}
+        for merge_id, merge in self._fanouts.items():  # type: ignore[attr-defined]
+            report[merge_id] = {
+                "active_successors": list(getattr(merge, "active_successor_ids")),
+                "cancelled_successors": list(getattr(merge, "cancelled_successor_ids")),
+                "provenance": getattr(merge, "physical_sources")(),
+                "storage_size": getattr(merge, "storage_size"),
+            }
+        return report
 
     def _fault(self, point: str) -> None:
         if self.fault_hook is not None:
@@ -208,6 +269,14 @@ class ActivationPool:
                 "active_activations": len(self.active_activation_ids()),
                 "stored_blocks": len(self._blocks),
                 "microbatches": {key: len(value) for key, value in sorted(self._microbatches.items()) if value},
+                "fanouts": {
+                    merge_id: {
+                        "active_successors": list(merge.active_successor_ids),
+                        "cancelled_successors": list(merge.cancelled_successor_ids),
+                        "physical_positions": len(merge.provenance_map()),
+                    }
+                    for merge_id, merge in sorted(self._fanouts.items())
+                },
                 "metrics": self.metrics.to_dict(),
                 "references": {
                     key: {"saved": value.saved_refs, "leases": value.lease_refs}
