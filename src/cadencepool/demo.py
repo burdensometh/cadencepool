@@ -38,6 +38,16 @@ def run_demo() -> dict[str, object]:
     with pool.lease(view_saved.activation_id) as decoded_view:
         view_values = decoded_view.values
 
+    slice_pool = ActivationPool(codec, BudgetPolicy(0.0, 0.0, 0.0, True))
+    slice_tensor = Tensor.from_values(
+        [sin(index / 5.0) for index in range(20)], (4, 5), "sliceable"
+    )
+    slice_saved = slice_pool.save(slice_tensor, "slice")
+    with slice_pool.lease_slice(slice_saved.activation_id, slice(3, 14)) as sliced:
+        slice_values = sliced.values
+        slice_report = sliced.report()
+    slice_metrics = slice_pool.metrics.to_dict()
+
     session_pool = ActivationPool(codec, BudgetPolicy(0.06, 0.4, 0.12, preserve_sign=True))
     session = TrainingSession(session_pool)
     layer = build_layer()
@@ -77,6 +87,12 @@ def run_demo() -> dict[str, object]:
             "layout": shared_view.layout.to_dict(),
             "decoded_values": view_values,
             "gradient_difference": gradient_difference.to_dict(),
+        },
+        "slice_lease": {
+            "request": {"kind": "flat", "start": 3, "stop": 14},
+            "decoded_values": slice_values,
+            "report": slice_report,
+            "pool_metrics": slice_metrics,
         },
         "microbatch_audit": {
             "peak_physical_bytes": peak,

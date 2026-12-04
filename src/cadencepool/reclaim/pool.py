@@ -5,13 +5,15 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import count
 from threading import RLock
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from ..budget import BudgetDecision, BudgetPolicy
 from ..budget.policy import BudgetEvaluator, BudgetResult
 from ..codec import BlockCodec, EncodedBlock, EncodedTensor
 from ..errors import LeaseError, PoolStateError
 from ..tensor import Tensor
+from ..tensor.slice import LogicalSlice, resolve_logical_slice
+from .slice import SliceLease, plan_slice_blocks
 
 
 @dataclass(slots=True)
@@ -45,6 +47,10 @@ class PoolMetrics:
     blocks_reclaimed: int = 0
     decode_count: int = 0
     fallback_blocks: int = 0
+    slice_leases: int = 0
+    slice_blocks_decoded: int = 0
+    slice_touched_bytes: int = 0
+    slice_decoded_block_bytes: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -55,6 +61,10 @@ class PoolMetrics:
             "blocks_reclaimed": self.blocks_reclaimed,
             "decode_count": self.decode_count,
             "fallback_blocks": self.fallback_blocks,
+            "slice_leases": self.slice_leases,
+            "slice_blocks_decoded": self.slice_blocks_decoded,
+            "slice_touched_bytes": self.slice_touched_bytes,
+            "slice_decoded_block_bytes": self.slice_decoded_block_bytes,
         }
 
 
@@ -135,7 +145,26 @@ class ActivationPool:
             raise PoolStateError(f"unknown activation {activation_id}") from exc
 
     @contextmanager
-    def lease(self, activation_id: str) -> Iterator[Tensor]:
+    def lease(
+        self,
+        activation_id: str,
+        selection: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Iterator[Tensor]:
+        """Lease a saved activation for backward decoding.
+
+        With no slice selection this is the original whole-tensor lease: every
+        manifest block is pinned and the full tensor is decoded.  Passing a
+        logical slice (a :class:`~cadencepool.tensor.LogicalSlice`, a
+        ``slice``/integer, or a tuple of per-axis specs) delegates to
+        :meth:`lease_slice`, which decodes only intersecting blocks and yields
+        a :class:`SliceLease` (a ``Tensor`` with byte/decode accounting).
+        """
+        if selection is not None or args or kwargs:
+            with self.lease_slice(activation_id, selection, *args, **kwargs) as sliced:
+                yield sliced
+            return
         with self._lock:
             saved = self.get(activation_id)
             if saved.released:
@@ -164,6 +193,142 @@ class ActivationPool:
                     if record.lease_refs < 0:
                         raise LeaseError("negative lease reference count")
                     self._maybe_reclaim(record.block.content_id)
+
+    @staticmethod
+    def _normalize_slice_request(
+        selection: Any,
+        start: int | None,
+        stop: int | None,
+        step: int | None,
+    ) -> LogicalSlice:
+        # Keyword bounds: lease_slice(id, start=2, stop=5)
+        if selection is None and (start is not None or stop is not None or step is not None):
+            return LogicalSlice.flat(slice(start, stop, step))
+        # Positional numeric bounds: lease_slice(id, 2, 5) binds
+        # selection=2, start=5 in the flexible signature below.
+        if (
+            isinstance(selection, int)
+            and not isinstance(selection, bool)
+            and start is not None
+            and stop is None
+        ):
+            return LogicalSlice.flat(slice(selection, start, step))
+        return LogicalSlice.coerce(selection)
+
+    @contextmanager
+    def lease_slice(
+        self,
+        activation_id: str,
+        selection: Any = None,
+        start: int | None = None,
+        stop: int | None = None,
+        step: int | None = None,
+        **extra: Any,
+    ) -> Iterator[SliceLease]:
+        """Lease only the blocks intersecting a logical tensor slice.
+
+        ``selection`` accepts a :class:`LogicalSlice`, a flat ``slice`` (or
+        integer ordinal), or a tuple of per-axis ``slice``/``int`` specs.
+        The positional ``lease_slice(id, start, stop)`` spelling is also
+        accepted, as are the ``slice=``/``logical_slice=`` keyword aliases.
+        Only intersecting blocks get lease references and are decoded (via
+        :meth:`BlockCodec.decode_slice`); untouched blocks are neither counted
+        nor materialized.  The yielded :class:`SliceLease` is a contiguous
+        ``Tensor`` of the sliced shape in correct logical order and carries
+        ``touched_bytes`` and block accounting.
+        """
+        if selection is None:
+            selection = extra.pop("slice", None)
+            if selection is None:
+                selection = extra.pop("logical_slice", None)
+            if selection is None:
+                selection = extra.pop("slice_spec", None)
+        if extra:
+            raise TypeError(
+                f"lease_slice() got unexpected keyword argument(s): {sorted(extra)}"
+            )
+        request = self._normalize_slice_request(selection, start, stop, step)
+        with self._lock:
+            saved = self.get(activation_id)
+            if saved.released:
+                raise LeaseError("cannot decode a released activation")
+            resolved = resolve_logical_slice(saved.encoded.layout, request)
+            plans = plan_slice_blocks(saved.encoded.blocks, resolved)
+            pinned: list[BlockRecord] = []
+            try:
+                for plan in plans:
+                    record = self._blocks.get(plan.block.content_id)
+                    if record is None:
+                        raise LeaseError(f"block {plan.block.content_id} has been reclaimed")
+                    record.lease_refs += 1
+                    pinned.append(record)
+            except Exception:
+                for record in pinned:
+                    record.lease_refs -= 1
+                raise
+
+        try:
+            self._fault("before-decode")
+            values_by_ordinal: dict[int, float] = {}
+            decoded_block_bytes = 0
+            decoded_payload_bytes = 0
+            for plan in plans:
+                span = self.codec.decode_slice(plan.block, plan.lo, plan.hi)
+                width = plan.hi - plan.lo
+                decoded_block_bytes += plan.block.physical_bytes
+                if plan.block.mode == "lossless":
+                    decoded_payload_bytes += width * 8
+                else:
+                    decoded_payload_bytes += width
+                for local, value in zip(range(plan.lo, plan.hi), span):
+                    values_by_ordinal[plan.block.logical_start + local] = value
+            values = [values_by_ordinal[ordinal] for ordinal in resolved.ordinals]
+            lease = SliceLease.build(
+                activation_id=activation_id,
+                selection=request,
+                resolved=resolved,
+                values=values,
+                block_ids=[plan.block.content_id for plan in plans],
+                decode_count=len(plans),
+                decoded_block_bytes=decoded_block_bytes,
+                decoded_payload_bytes=decoded_payload_bytes,
+                name=f"{saved.encoded.name}.slice",
+            )
+            self.metrics.decode_count += len(plans)
+            self.metrics.slice_leases += 1
+            self.metrics.slice_blocks_decoded += len(plans)
+            self.metrics.slice_touched_bytes += resolved.count * 8
+            self.metrics.slice_decoded_block_bytes += decoded_block_bytes
+            yield lease
+        finally:
+            with self._lock:
+                for record in pinned:
+                    record.lease_refs -= 1
+                    if record.lease_refs < 0:
+                        raise LeaseError("negative lease reference count")
+                    self._maybe_reclaim(record.block.content_id)
+
+    @contextmanager
+    def lease_range(
+        self,
+        activation_id: str,
+        start: int,
+        stop: int | None = None,
+        step: int | None = None,
+    ) -> Iterator[SliceLease]:
+        """Flat logical-range lease: ``lease_range(id, stop)`` or ``(id, start, stop)``."""
+        if stop is None:
+            start, stop = 0, start
+        with self.lease_slice(activation_id, slice(start, stop, step)) as sliced:
+            yield sliced
+
+    # Descriptive aliases for the partial-lease entry point.
+    slice_lease = lease_slice
+    lease_logical_slice = lease_slice
+    lease_tensor_slice = lease_slice
+    request_slice = lease_slice
+    partial_lease = lease_slice
+    slice_decode = lease_slice
 
     def _drop_saved_ref(self, block_id: str) -> None:
         record = self._blocks.get(block_id)
