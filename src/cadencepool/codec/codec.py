@@ -8,7 +8,7 @@ from typing import Iterable, Sequence
 
 from ..errors import CodecError
 from ..tensor import Tensor, TensorLayout
-from .block import EncodedBlock, EncodedTensor, Outlier
+from .block import EncodedBlock, EncodedTensor, Outlier, content_identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +101,10 @@ class BlockCodec:
             logical_start, len(values), "quantized", codebook, bytes(codes), tuple(outliers), b"", "", "", layout_id
         )
         checksum = provisional.payload_checksum()
-        identity = sha256(f"{layout_id}:{logical_start}:{checksum}".encode("ascii")).hexdigest()
+        # Content identity covers the canonical payload only: it never includes
+        # the logical start or the manifest layout, so identical encoded bytes
+        # produced at different positions share one content identity.
+        identity = content_identity(checksum)
         return EncodedBlock(
             logical_start, len(values), "quantized", codebook, bytes(codes), tuple(outliers), b"", checksum, identity, layout_id
         )
@@ -110,7 +113,7 @@ class BlockCodec:
         raw = b"".join(pack("!d", value) for value in values)
         provisional = EncodedBlock(logical_start, len(values), "lossless", (), b"", (), raw, "", "", layout_id)
         checksum = provisional.payload_checksum()
-        identity = sha256(f"{layout_id}:{logical_start}:{checksum}".encode("ascii")).hexdigest()
+        identity = content_identity(checksum)
         return EncodedBlock(logical_start, len(values), "lossless", (), b"", (), raw, checksum, identity, layout_id)
 
     def decode_block(self, block: EncodedBlock) -> list[float]:

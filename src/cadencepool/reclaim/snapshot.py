@@ -91,8 +91,7 @@ class SnapshotCodec:
         admitted: list[str] = []
         try:
             for block in encoded.blocks:
-                pool._admit_block(block)
-                admitted.append(block.content_id)
+                admitted.append(pool._admit_block(block))
             saved = SavedActivation(
                 activation_id, encoded, microbatch,
                 decisions[0].policy_version if decisions else pool.policy.version,
@@ -102,8 +101,8 @@ class SnapshotCodec:
             pool._microbatches.setdefault(microbatch, set()).add(activation_id)
             pool.metrics.fallback_blocks += saved.fallback_blocks
         except Exception:
-            for block_id in admitted:
-                pool._drop_saved_ref(block_id)
+            for key in admitted:
+                pool._drop_saved_ref(key)
             raise
 
     @classmethod
