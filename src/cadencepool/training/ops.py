@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from ..errors import LayoutError
+from ..reclaim.recompute import RecomputeRecipe
 from ..tensor import Tensor
 
 
@@ -52,6 +53,14 @@ class Linear:
             Tensor.from_values(dw, (outputs, features), "linear.grad_weight"),
             Tensor.from_values(db, (outputs,), "linear.grad_bias") if self.bias is not None else None,
         )
+
+    def replay_recipe(self, source_activation_id: str) -> RecomputeRecipe:
+        """Plan to recompute this layer's output from the retained step input.
+
+        The recipe closes over the operator parameters (weight and bias) only;
+        everything else comes from the source activation at restore time.
+        """
+        return RecomputeRecipe(source_activation_id, "linear.forward", lambda source: self.forward(source))
 
 
 class ReLU:

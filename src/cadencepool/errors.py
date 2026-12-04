@@ -26,6 +26,10 @@ class LeaseError(PoolStateError):
     pass
 
 
+class RecomputeError(PoolStateError):
+    pass
+
+
 class SnapshotError(CadencePoolError):
     pass
 

@@ -19,6 +19,11 @@ class SnapshotCodec:
         activations = []
         for activation_id in pool.active_activation_ids():
             saved = pool.get(activation_id)
+            if saved.evicted:
+                raise SnapshotError(
+                    "cannot snapshot a pool with evicted activations; "
+                    "release them or keep them stored before dumping"
+                )
             activations.append(
                 {
                     "activation_id": saved.activation_id,

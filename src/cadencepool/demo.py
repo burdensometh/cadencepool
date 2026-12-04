@@ -10,7 +10,7 @@ from .codec import BlockCodec, CodecConfig
 from .reclaim import ActivationPool, SnapshotCodec
 from .reference import compare_gradients, reference_linear_relu_sum
 from .tensor import Tensor
-from .training import Linear, TrainingSession
+from .training import Linear, ReLU, Sum, TrainingSession
 
 
 def build_layer() -> Linear:
@@ -56,6 +56,51 @@ def run_demo() -> dict[str, object]:
             pass
         multi.release(activation_id)
 
+    recompute_policy = BudgetPolicy(0.06, 0.4, 0.12, preserve_sign=True)
+    wide_layer = Linear(
+        Tensor.from_values(
+            [0.6, -0.1, 0.3, 0.2, 0.7, -0.4, 0.1, 0.5, -0.2, 0.4, -0.3, 0.8, -0.5, 0.2, 0.1, 0.3, -0.6, 0.4],
+            (6, 3),
+            "wide.weight",
+        ),
+        Tensor.from_values([0.05, -0.1, 0.0, 0.15, -0.05, 0.1], (6,), "wide.bias"),
+    )
+    step_inputs = [
+        Tensor.from_values([sin(step + index / 5) for index in range(6)], (2, 3), f"step-{step}")
+        for step in range(3)
+    ]
+    kept_pool = ActivationPool(codec, recompute_policy)
+    evicted_pool = ActivationPool(codec, recompute_policy)
+    worst_gradient = 0.0
+    for step, step_input in enumerate(step_inputs):
+        hidden = wide_layer.forward(step_input)
+        reference = reference_linear_relu_sum(step_input, wide_layer)
+        kept_pool.save(hidden, f"step-{step}")
+        saved_input = evicted_pool.save(step_input, f"step-{step}")
+        saved_hidden = evicted_pool.save(
+            hidden, f"step-{step}", recipe=wide_layer.replay_recipe(saved_input.activation_id)
+        )
+        # Per-step selection: evict the recomputable hidden activation; the
+        # non-replayable step input stays retained.
+        evicted_pool.evict_microbatch(f"step-{step}")
+        output = ReLU.forward(hidden)
+        grad_output = Sum.backward(output)
+        with evicted_pool.lease(saved_hidden.activation_id) as restored_hidden:
+            grad_hidden = ReLU.backward(restored_hidden, grad_output)
+        _, grad_weight, _ = wide_layer.backward(step_input, grad_hidden)
+        difference = compare_gradients(reference.grad_weight, grad_weight)
+        worst_gradient = max(worst_gradient, difference.max_absolute)
+    recompute_report = {
+        "steps": len(step_inputs),
+        "retained_bytes_standard": kept_pool.metrics.current_bytes,
+        "retained_bytes_with_eviction": evicted_pool.metrics.current_bytes,
+        "evicted_activations": evicted_pool.metrics.evictions,
+        "verified_recomputes": evicted_pool.metrics.recomputes,
+        "worst_gradient_absolute": worst_gradient,
+        "budget_max_absolute": recompute_policy.max_absolute,
+        "gradient_within_budget": worst_gradient <= recompute_policy.max_absolute,
+    }
+
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / "pool.json"
         SnapshotCodec.dump(pool, snapshot)
@@ -83,6 +128,7 @@ def run_demo() -> dict[str, object]:
             "bytes_after_release": multi.metrics.current_bytes,
             "decode_count": multi.metrics.decode_count,
         },
+        "recompute_eviction": recompute_report,
         "snapshot": {"restored_activations": restored_count},
     }
     return report
