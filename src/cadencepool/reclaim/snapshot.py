@@ -9,6 +9,7 @@ from ..budget.policy import BudgetDecision, BudgetResult
 from ..codec import EncodedTensor
 from ..errors import SnapshotError
 from .pool import ActivationPool, SavedActivation
+from .receipt import BackwardReceipt, GradientLedger
 
 
 class SnapshotCodec:
@@ -40,6 +41,11 @@ class SnapshotCodec:
                 "refinement_rounds": pool.codec.config.refinement_rounds,
             },
             "activations": activations,
+            # Committed completions outlive the activations they completed:
+            # their block payloads are reclaimed, but the receipt (and the
+            # gradient ledger totals) must survive a reopen so retries replay.
+            "completions": [receipt.to_dict() for receipt in pool.receipts()],
+            "gradient_ledger": pool.ledger().to_dict(),
         }
         Path(path).write_text(json.dumps(document, indent=2, sort_keys=True, allow_nan=True) + "\n", encoding="utf-8")
 
@@ -138,5 +144,16 @@ class SnapshotCodec:
                 pool, str(item["activation_id"]), encoded, str(item["microbatch"]),
                 decisions, int(item.get("storage_generation", 0)),
             )
+        # Reinstall committed completions.  Their gradients are reconstructed
+        # from the snapshot rather than re-derived, so a retry after reopen
+        # returns the exact committed result and does not accumulate again.
+        ledger_value = document.get("gradient_ledger")
+        ledger = GradientLedger.from_dict(ledger_value) if ledger_value is not None else None
+        count_ledger = ledger is None
+        if ledger is not None:
+            pool.restore_ledger(ledger)
+        for raw in document.get("completions", []):
+            receipt = BackwardReceipt.from_dict(raw)
+            pool._restore_receipt(receipt, count_ledger=count_ledger)
         return pool
 
