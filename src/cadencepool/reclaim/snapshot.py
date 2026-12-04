@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from ..budget import BudgetPolicy, ErrorCertificate
 from ..budget.policy import BudgetDecision, BudgetResult
 from ..codec import EncodedTensor
+from ..contracts import BlockContractOutcome, OperatorContract, contract_from_dict
 from ..errors import SnapshotError
 from .pool import ActivationPool, SavedActivation
 
 
 class SnapshotCodec:
-    CURRENT_VERSION = 2
+    CURRENT_VERSION = 3
 
     @classmethod
     def dump(cls, pool: ActivationPool, path: str | Path) -> None:
@@ -26,6 +27,7 @@ class SnapshotCodec:
                     "microbatch": saved.microbatch,
                     "policy_version": saved.policy_version,
                     "storage_generation": saved.storage_generation,
+                    "contracts": [contract.to_dict() for contract in saved.contracts],
                     "decisions": [item.to_dict() for item in saved.decisions],
                 }
             )
@@ -87,16 +89,17 @@ class SnapshotCodec:
         microbatch: str,
         decisions: tuple[BudgetResult, ...],
         storage_generation: int,
+        contracts: Sequence[OperatorContract] = (),
     ) -> None:
         admitted: list[str] = []
         try:
             for block in encoded.blocks:
-                pool._admit_block(block)
+                pool._admit_block(block, contracts)
                 admitted.append(block.content_id)
             saved = SavedActivation(
                 activation_id, encoded, microbatch,
                 decisions[0].policy_version if decisions else pool.policy.version,
-                decisions, storage_generation,
+                decisions, storage_generation, tuple(contracts),
             )
             pool._activations[activation_id] = saved
             pool._microbatches.setdefault(microbatch, set()).add(activation_id)
@@ -117,13 +120,18 @@ class SnapshotCodec:
         version = int(document.get("version", 0))
         if version == 1:
             return cls._load_v1(document)
-        if version != cls.CURRENT_VERSION:
+        if version not in (2, cls.CURRENT_VERSION):
             raise SnapshotError(f"unsupported snapshot version {version}")
         from ..codec import BlockCodec, CodecConfig
 
         pool = ActivationPool(BlockCodec(CodecConfig(**document["codec"])), BudgetPolicy.from_dict(document["policy"]))
         for item in document.get("activations", []):
             encoded = EncodedTensor.from_dict(item["encoded"])
+            # v2 snapshots predate operator contracts: absent entries keep the
+            # existing budget-only behaviour on restore.
+            contracts = tuple(
+                contract_from_dict(raw) for raw in item.get("contracts", [])
+            )
             decisions = tuple(
                 BudgetResult(
                     block=encoded.blocks[index],
@@ -131,12 +139,16 @@ class SnapshotCodec:
                     decision=BudgetDecision(raw["decision"]),
                     reasons=tuple(str(x) for x in raw.get("reasons", [])),
                     policy_version=str(raw["policy_version"]),
+                    contract_outcomes=tuple(
+                        BlockContractOutcome.from_dict(outcome)
+                        for outcome in raw.get("contract_outcomes", [])
+                    ),
                 )
                 for index, raw in enumerate(item["decisions"])
             )
             cls._restore_activation(
                 pool, str(item["activation_id"]), encoded, str(item["microbatch"]),
-                decisions, int(item.get("storage_generation", 0)),
+                decisions, int(item.get("storage_generation", 0)), contracts,
             )
         return pool
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Sequence
 
+from ..contracts import OperatorContract, ReLUSignContract
 from ..reclaim import ActivationPool, SavedActivation
 from ..tensor import Tensor
 from .ops import Linear, ReLU, Sum
@@ -23,12 +25,26 @@ class TrainingSession:
     def __init__(self, pool: ActivationPool) -> None:
         self.pool = pool
 
-    def save_for_backward(self, tensor: Tensor, microbatch: str) -> SavedActivation:
-        return self.pool.save(tensor, microbatch)
+    def save_for_backward(
+        self,
+        tensor: Tensor,
+        microbatch: str,
+        contracts: Sequence[OperatorContract] | None = None,
+    ) -> SavedActivation:
+        return self.pool.save(tensor, microbatch, contracts)
 
-    def linear_relu_sum(self, activation: Tensor, layer: Linear, microbatch: str = "default") -> TrainingResult:
+    def linear_relu_sum(
+        self,
+        activation: Tensor,
+        layer: Linear,
+        microbatch: str = "default",
+        extra_contracts: Sequence[OperatorContract] = (),
+    ) -> TrainingResult:
         hidden = layer.forward(activation)
-        saved = self.save_for_backward(hidden, microbatch)
+        # ReLU backward reads the sign of this saved tensor, so its sign
+        # contract is declared alongside any additional consumer contracts.
+        contracts = (ReLUSignContract(), *extra_contracts)
+        saved = self.save_for_backward(hidden, microbatch, contracts)
         output = ReLU.forward(hidden)
         loss = Sum.forward(output)
         grad_output = Sum.backward(output)

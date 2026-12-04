@@ -5,13 +5,38 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import count
 from threading import RLock
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Sequence
 
 from ..budget import BudgetDecision, BudgetPolicy
 from ..budget.policy import BudgetEvaluator, BudgetResult
 from ..codec import BlockCodec, EncodedBlock, EncodedTensor
+from ..contracts import OperatorContract
 from ..errors import LeaseError, PoolStateError
 from ..tensor import Tensor
+
+
+def _normalize_contracts(
+    contracts: Sequence[OperatorContract] | None,
+) -> tuple[OperatorContract, ...]:
+    """Deduplicate declared contracts by their (kind, name) identity.
+
+    A block shared by several successor operators must satisfy every contract
+    ever declared for it, so contracts are identified rather than replaced.
+    Within one save the same contract is only evaluated once; across saves the
+    pool unions the requirements (see ``_admit_block``).
+    """
+    if not contracts:
+        return ()
+    seen: set[tuple[str, str]] = set()
+    normalized: list[OperatorContract] = []
+    for contract in contracts:
+        if not isinstance(contract, OperatorContract):
+            raise TypeError("save contracts must be OperatorContract instances")
+        identity = (contract.kind, contract.name)
+        if identity not in seen:
+            seen.add(identity)
+            normalized.append(contract)
+    return tuple(normalized)
 
 
 @dataclass(slots=True)
@@ -19,6 +44,7 @@ class BlockRecord:
     block: EncodedBlock
     saved_refs: int = 0
     lease_refs: int = 0
+    contract_names: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -29,6 +55,7 @@ class SavedActivation:
     policy_version: str
     decisions: tuple[BudgetResult, ...]
     storage_generation: int
+    contracts: tuple[OperatorContract, ...] = ()
     released: bool = False
 
     @property
@@ -82,28 +109,58 @@ class ActivationPool:
         if self.fault_hook is not None:
             self.fault_hook(point)
 
-    def _admit_block(self, block: EncodedBlock) -> None:
+    def _admit_block(
+        self,
+        block: EncodedBlock,
+        contracts: Sequence[OperatorContract] = (),
+    ) -> None:
         record = self._blocks.get(block.content_id)
         if record is not None:
             if record.block.layout_id != block.layout_id or record.block.checksum != block.checksum:
                 raise PoolStateError("content identity collision")
             record.saved_refs += 1
+            self._merge_contracts(record, contracts)
             self.metrics.blocks_reused += 1
             return
         projected = self.metrics.current_bytes + block.physical_bytes
         if self.byte_limit is not None and projected > self.byte_limit:
             raise PoolStateError(f"pool byte limit {self.byte_limit} would be exceeded")
-        self._blocks[block.content_id] = BlockRecord(block, saved_refs=1)
+        self._blocks[block.content_id] = BlockRecord(
+            block, saved_refs=1,
+            contract_names=tuple(sorted(contract.name for contract in contracts)),
+        )
         self.metrics.blocks_created += 1
         self.metrics.current_bytes = projected
         self.metrics.peak_bytes = max(self.metrics.peak_bytes, projected)
 
-    def save(self, tensor: Tensor, microbatch: str = "default") -> SavedActivation:
+    @staticmethod
+    def _merge_contracts(
+        record: BlockRecord, contracts: Sequence[OperatorContract]
+    ) -> None:
+        """Union a new save's contracts into an existing block record.
+
+        Requirements accumulate: a later save can add contract names but can
+        never remove or overwrite the requirements an earlier consumer placed
+        on the same content-addressed block.
+        """
+        if not contracts:
+            return
+        existing = set(record.contract_names)
+        existing.update(contract.name for contract in contracts)
+        record.contract_names = tuple(sorted(existing))
+
+    def save(
+        self,
+        tensor: Tensor,
+        microbatch: str = "default",
+        contracts: Sequence[OperatorContract] | None = None,
+    ) -> SavedActivation:
+        normalized = _normalize_contracts(contracts)
         evaluator = BudgetEvaluator(self.codec, self.policy)
         decisions: list[BudgetResult] = []
         layout_id = tensor.layout.identity()
         for start, values in self.codec.split_values(tensor):
-            decisions.append(evaluator.evaluate(values, start, layout_id))
+            decisions.append(evaluator.evaluate(values, start, layout_id, normalized))
         encoded = self.codec.make_tensor(tensor, [item.block for item in decisions])
         activation_id = sha256(
             f"{encoded.tensor_id}:{microbatch}:{next(self._ids)}".encode("utf-8")
@@ -112,12 +169,12 @@ class ActivationPool:
         with self._lock:
             try:
                 for decision in decisions:
-                    self._admit_block(decision.block)
+                    self._admit_block(decision.block, normalized)
                     admitted.append(decision.block.content_id)
                 self._fault("after-block-admission")
                 saved = SavedActivation(
                     activation_id, encoded, microbatch, self.policy.version,
-                    tuple(decisions), tensor.storage.generation,
+                    tuple(decisions), tensor.storage.generation, normalized,
                 )
                 self._activations[activation_id] = saved
                 self._microbatches.setdefault(microbatch, set()).add(activation_id)
@@ -210,7 +267,11 @@ class ActivationPool:
                 "microbatches": {key: len(value) for key, value in sorted(self._microbatches.items()) if value},
                 "metrics": self.metrics.to_dict(),
                 "references": {
-                    key: {"saved": value.saved_refs, "leases": value.lease_refs}
+                    key: {
+                        "saved": value.saved_refs,
+                        "leases": value.lease_refs,
+                        "contracts": list(value.contract_names),
+                    }
                     for key, value in sorted(self._blocks.items())
                 },
             }

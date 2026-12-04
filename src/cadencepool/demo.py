@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .budget import BudgetPolicy
 from .codec import BlockCodec, CodecConfig
+from .contracts import ContractVerdict, ReLUSignContract
 from .reclaim import ActivationPool, SnapshotCodec
 from .reference import compare_gradients, reference_linear_relu_sum
 from .tensor import Tensor
@@ -56,6 +57,19 @@ def run_demo() -> dict[str, object]:
             pass
         multi.release(activation_id)
 
+    # Operator error contract: the loose numeric budget accepts the quantized
+    # block, but the ReLU sign contract rejects its cross-zero element and the
+    # block falls back to the lossless encoding with the reason recorded.
+    sign_codec = BlockCodec(CodecConfig(block_size=8, codebook_size=2, outlier_sigma=100.0))
+    sign_policy = BudgetPolicy(0.05, 2.5, 0.10, preserve_sign=False)
+    cross_zero = Tensor.from_values(
+        [-0.02, 0.02, 0.02, 0.02, 0.02, 1.0, 1.0, 1.0], (2, 4), "cross-zero"
+    )
+    uncontracted = ActivationPool(sign_codec, sign_policy).save(cross_zero, "plain")
+    contracted_pool = ActivationPool(sign_codec, sign_policy)
+    contracted = contracted_pool.save(cross_zero, "gated", [ReLUSignContract()])
+    outcome = contracted.decisions[0].contract_outcomes[0]
+
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / "pool.json"
         SnapshotCodec.dump(pool, snapshot)
@@ -82,6 +96,13 @@ def run_demo() -> dict[str, object]:
             "peak_physical_bytes": peak,
             "bytes_after_release": multi.metrics.current_bytes,
             "decode_count": multi.metrics.decode_count,
+        },
+        "operator_contract": {
+            "budget_only_decision": uncontracted.decisions[0].decision.value,
+            "contract_verdict": outcome.verdict.value,
+            "contract_reasons": list(outcome.reasons),
+            "fallback_decision": contracted.decisions[0].decision.value,
+            "fallback_block_modes": [item.block.mode for item in contracted.decisions],
         },
         "snapshot": {"restored_activations": restored_count},
     }

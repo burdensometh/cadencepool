@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Sequence
 
 from ..codec import BlockCodec, EncodedBlock
+from ..contracts import BlockContractOutcome, OperatorContract
 from ..errors import BudgetError
 from .certificate import ErrorCertificate
 
@@ -65,6 +66,7 @@ class BudgetResult:
     decision: BudgetDecision
     reasons: tuple[str, ...]
     policy_version: str
+    contract_outcomes: tuple[BlockContractOutcome, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -73,6 +75,7 @@ class BudgetResult:
             "decision": self.decision.value,
             "reasons": list(self.reasons),
             "policy_version": self.policy_version,
+            "contract_outcomes": [outcome.to_dict() for outcome in self.contract_outcomes],
         }
 
 
@@ -81,14 +84,35 @@ class BudgetEvaluator:
         self.codec = codec
         self.policy = policy
 
-    def evaluate(self, values: Sequence[float], logical_start: int, layout_id: str) -> BudgetResult:
+    def evaluate(
+        self,
+        values: Sequence[float],
+        logical_start: int,
+        layout_id: str,
+        contracts: Sequence[OperatorContract] = (),
+    ) -> BudgetResult:
         candidate = self.codec.encode_candidate(values, logical_start, layout_id)
         decoded = self.codec.decode_block(candidate)
         certificate = ErrorCertificate.compare(values, decoded)
         accepted, reasons = self.policy.accepts(certificate)
-        if accepted:
-            return BudgetResult(candidate, certificate, BudgetDecision.QUANTIZED, (), self.policy.version)
+        outcomes = tuple(
+            contract.evaluate(values, decoded, certificate) for contract in contracts
+        )
+        contract_reasons = tuple(
+            reason
+            for outcome in outcomes
+            if not outcome.accepted
+            for reason in outcome.reasons
+        )
+        if accepted and not contract_reasons:
+            return BudgetResult(
+                candidate, certificate, BudgetDecision.QUANTIZED, (),
+                self.policy.version, outcomes,
+            )
         fallback = self.codec.lossless(values, logical_start, layout_id)
         exact = ErrorCertificate.compare(values, self.codec.decode_block(fallback))
-        return BudgetResult(fallback, exact, BudgetDecision.LOSSLESS_FALLBACK, reasons, self.policy.version)
+        return BudgetResult(
+            fallback, exact, BudgetDecision.LOSSLESS_FALLBACK,
+            reasons + contract_reasons, self.policy.version, outcomes,
+        )
 
