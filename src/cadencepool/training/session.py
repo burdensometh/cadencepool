@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..reclaim import ActivationPool, SavedActivation
+from ..reclaim import ActivationPool, SaveSemantics, SavedActivation
 from ..tensor import Tensor
 from .ops import Linear, ReLU, Sum
 
@@ -23,12 +23,31 @@ class TrainingSession:
     def __init__(self, pool: ActivationPool) -> None:
         self.pool = pool
 
-    def save_for_backward(self, tensor: Tensor, microbatch: str) -> SavedActivation:
-        return self.pool.save(tensor, microbatch)
+    def save_for_backward(
+        self,
+        tensor: Tensor,
+        microbatch: str,
+        semantics: SaveSemantics | str | None = None,
+        *,
+        copy_on_write: bool | None = None,
+    ) -> SavedActivation:
+        return self.pool.save(
+            tensor, microbatch, semantics, copy_on_write=copy_on_write
+        )
 
-    def linear_relu_sum(self, activation: Tensor, layer: Linear, microbatch: str = "default") -> TrainingResult:
+    def linear_relu_sum(
+        self,
+        activation: Tensor,
+        layer: Linear,
+        microbatch: str = "default",
+        semantics: SaveSemantics | str | None = None,
+        *,
+        copy_on_write: bool | None = None,
+    ) -> TrainingResult:
         hidden = layer.forward(activation)
-        saved = self.save_for_backward(hidden, microbatch)
+        saved = self.save_for_backward(
+            hidden, microbatch, semantics, copy_on_write=copy_on_write
+        )
         output = ReLU.forward(hidden)
         loss = Sum.forward(output)
         grad_output = Sum.backward(output)

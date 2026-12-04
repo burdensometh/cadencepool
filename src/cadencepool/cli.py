@@ -10,7 +10,7 @@ from .reclaim import SnapshotCodec
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cadencepool")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("demo", help="run the four observable product flows")
+    subparsers.add_parser("demo", help="run the observable product flows")
     inspect_parser = subparsers.add_parser("inspect", help="inspect a v1 or v2 pool snapshot")
     inspect_parser.add_argument("snapshot")
     return parser

@@ -38,6 +38,29 @@ def run_demo() -> dict[str, object]:
     with pool.lease(view_saved.activation_id) as decoded_view:
         view_values = decoded_view.values
 
+    alias_pool = ActivationPool(codec, BudgetPolicy(0.0, 0.0, 0.0, preserve_sign=True))
+    alias_base = Tensor.from_values([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], (2, 3), "alias-base")
+    alias_view = alias_base.transpose(0, 1, "alias-view")
+    snapshot_saved = alias_pool.save(alias_view, "alias-snapshot")
+    copy_on_write_saved = alias_pool.save(alias_view, "alias-cow", copy_on_write=True)
+    # A write through the base touches a physical position the transposed view also
+    # addresses; copy-on-write freezes exactly that window before it changes.
+    alias_base.write((0, 1), 200.0)
+    with alias_pool.lease(snapshot_saved.activation_id) as decoded_snapshot:
+        alias_snapshot_values = decoded_snapshot.values
+    with alias_pool.lease(copy_on_write_saved.activation_id) as decoded_cow:
+        alias_cow_values = decoded_cow.values
+    alias_report = {
+        "saved_semantics": [snapshot_saved.semantics.value, copy_on_write_saved.semantics.value],
+        "source_after_write": alias_base.values,
+        "copied_physical_indices": list(copy_on_write_saved.copied_indices),
+        "copied_windows": [list(window) for window in copy_on_write_saved.copied_windows],
+        "copy_on_write_frozen_bytes": alias_pool.metrics.copy_on_write_bytes,
+        "snapshot_matches_copy_on_write": alias_snapshot_values == alias_cow_values,
+        "snapshot_values": alias_snapshot_values,
+        "copy_on_write_values": alias_cow_values,
+    }
+
     session_pool = ActivationPool(codec, BudgetPolicy(0.06, 0.4, 0.12, preserve_sign=True))
     session = TrainingSession(session_pool)
     layer = build_layer()
@@ -78,6 +101,7 @@ def run_demo() -> dict[str, object]:
             "decoded_values": view_values,
             "gradient_difference": gradient_difference.to_dict(),
         },
+        "alias_write_semantics": alias_report,
         "microbatch_audit": {
             "peak_physical_bytes": peak,
             "bytes_after_release": multi.metrics.current_bytes,

@@ -8,7 +8,7 @@ from ..budget import BudgetPolicy, ErrorCertificate
 from ..budget.policy import BudgetDecision, BudgetResult
 from ..codec import EncodedTensor
 from ..errors import SnapshotError
-from .pool import ActivationPool, SavedActivation
+from .pool import ActivationPool, SaveSemantics, SavedActivation
 
 
 class SnapshotCodec:
@@ -16,19 +16,7 @@ class SnapshotCodec:
 
     @classmethod
     def dump(cls, pool: ActivationPool, path: str | Path) -> None:
-        activations = []
-        for activation_id in pool.active_activation_ids():
-            saved = pool.get(activation_id)
-            activations.append(
-                {
-                    "activation_id": saved.activation_id,
-                    "encoded": saved.encoded.to_dict(),
-                    "microbatch": saved.microbatch,
-                    "policy_version": saved.policy_version,
-                    "storage_generation": saved.storage_generation,
-                    "decisions": [item.to_dict() for item in saved.decisions],
-                }
-            )
+        activations = [pool.get(activation_id).to_manifest() for activation_id in pool.active_activation_ids()]
         document = {
             "format": "cadencepool-snapshot",
             "version": cls.CURRENT_VERSION,
@@ -94,9 +82,15 @@ class SnapshotCodec:
                 pool._admit_block(block)
                 admitted.append(block.content_id)
             saved = SavedActivation(
-                activation_id, encoded, microbatch,
-                decisions[0].policy_version if decisions else pool.policy.version,
-                decisions, storage_generation,
+                activation_id=activation_id,
+                _encoded=encoded,
+                microbatch=microbatch,
+                policy_version=decisions[0].policy_version if decisions else pool.policy.version,
+                _decisions=decisions,
+                storage_generation=storage_generation,
+                _pool=pool,
+                semantics=SaveSemantics.SNAPSHOT,
+                encoded_name=encoded.name,
             )
             pool._activations[activation_id] = saved
             pool._microbatches.setdefault(microbatch, set()).add(activation_id)
