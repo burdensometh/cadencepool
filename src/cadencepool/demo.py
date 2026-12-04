@@ -50,11 +50,11 @@ def run_demo() -> dict[str, object]:
     for batch in range(4):
         tensor = Tensor.from_values([sin(batch + index / 7) for index in range(32)], (4, 8), f"batch-{batch}")
         saved_ids.append(multi.save(tensor, f"micro-{batch}").activation_id)
-    peak = multi.metrics.peak_bytes
     for activation_id in saved_ids:
         with multi.lease(activation_id):
             pass
         multi.release(activation_id)
+    peak = multi.metrics.peak_bytes
 
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / "pool.json"
@@ -80,6 +80,9 @@ def run_demo() -> dict[str, object]:
         },
         "microbatch_audit": {
             "peak_physical_bytes": peak,
+            "resident_peak_bytes": multi.metrics.resident_peak_bytes,
+            "transient_peak_bytes": multi.metrics.transient_peak_bytes,
+            "logical_peak_bytes": multi.metrics.logical_peak_bytes,
             "bytes_after_release": multi.metrics.current_bytes,
             "decode_count": multi.metrics.decode_count,
         },

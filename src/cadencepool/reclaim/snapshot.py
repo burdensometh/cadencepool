@@ -98,9 +98,7 @@ class SnapshotCodec:
                 decisions[0].policy_version if decisions else pool.policy.version,
                 decisions, storage_generation,
             )
-            pool._activations[activation_id] = saved
-            pool._microbatches.setdefault(microbatch, set()).add(activation_id)
-            pool.metrics.fallback_blocks += saved.fallback_blocks
+            pool._register_activation(saved)
         except Exception:
             for block_id in admitted:
                 pool._drop_saved_ref(block_id)

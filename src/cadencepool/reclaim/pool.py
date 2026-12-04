@@ -12,6 +12,7 @@ from ..budget.policy import BudgetEvaluator, BudgetResult
 from ..codec import BlockCodec, EncodedBlock, EncodedTensor
 from ..errors import LeaseError, PoolStateError
 from ..tensor import Tensor
+from .memory import block_buffer_bytes, lease_buffer_bytes, manifest_buffer_bytes
 
 
 @dataclass(slots=True)
@@ -38,18 +39,47 @@ class SavedActivation:
 
 @dataclass(slots=True)
 class PoolMetrics:
-    current_bytes: int = 0
+    """Byte ledgers and counters for the pool.
+
+    The physical ledgers measure real Python buffers (see ``memory.py``).
+    ``resident_*`` tracks buffers the pool itself holds: encoded blocks with
+    their outlier side tables, plus saved-tensor manifests. ``transient_*``
+    tracks the decode buffers of live leases. ``current_bytes`` and
+    ``peak_bytes`` are the physical totals (resident + transient).
+
+    ``logical_*`` keeps the legacy logical payload estimate
+    (``EncodedBlock.physical_bytes``) as a separate statistic. It is a
+    content-size formula, not a buffer measurement, and must not be read as
+    the physical peak.
+    """
+
+    resident_current_bytes: int = 0
+    resident_peak_bytes: int = 0
+    transient_current_bytes: int = 0
+    transient_peak_bytes: int = 0
     peak_bytes: int = 0
+    logical_current_bytes: int = 0
+    logical_peak_bytes: int = 0
     blocks_created: int = 0
     blocks_reused: int = 0
     blocks_reclaimed: int = 0
     decode_count: int = 0
     fallback_blocks: int = 0
 
+    @property
+    def current_bytes(self) -> int:
+        return self.resident_current_bytes + self.transient_current_bytes
+
     def to_dict(self) -> dict[str, int]:
         return {
             "current_bytes": self.current_bytes,
             "peak_bytes": self.peak_bytes,
+            "resident_current_bytes": self.resident_current_bytes,
+            "resident_peak_bytes": self.resident_peak_bytes,
+            "transient_current_bytes": self.transient_current_bytes,
+            "transient_peak_bytes": self.transient_peak_bytes,
+            "logical_current_bytes": self.logical_current_bytes,
+            "logical_peak_bytes": self.logical_peak_bytes,
             "blocks_created": self.blocks_created,
             "blocks_reused": self.blocks_reused,
             "blocks_reclaimed": self.blocks_reclaimed,
@@ -73,6 +103,7 @@ class ActivationPool:
         self._blocks: dict[str, BlockRecord] = {}
         self._activations: dict[str, SavedActivation] = {}
         self._microbatches: dict[str, set[str]] = {}
+        self._live_lease_buffers: list[int] = []
         self._lock = RLock()
         self._ids = count(1)
         self.metrics = PoolMetrics()
@@ -82,6 +113,34 @@ class ActivationPool:
         if self.fault_hook is not None:
             self.fault_hook(point)
 
+    def _add_resident_bytes(self, amount: int) -> None:
+        metrics = self.metrics
+        metrics.resident_current_bytes += amount
+        metrics.resident_peak_bytes = max(metrics.resident_peak_bytes, metrics.resident_current_bytes)
+        metrics.peak_bytes = max(metrics.peak_bytes, metrics.current_bytes)
+
+    def _drop_resident_bytes(self, amount: int) -> None:
+        self.metrics.resident_current_bytes -= amount
+
+    def _add_transient_bytes(self, amount: int) -> None:
+        self._live_lease_buffers.append(amount)
+        metrics = self.metrics
+        metrics.transient_current_bytes += amount
+        metrics.transient_peak_bytes = max(metrics.transient_peak_bytes, metrics.transient_current_bytes)
+        metrics.peak_bytes = max(metrics.peak_bytes, metrics.current_bytes)
+
+    def _drop_transient_bytes(self, amount: int) -> None:
+        self._live_lease_buffers.remove(amount)
+        self.metrics.transient_current_bytes -= amount
+
+    def _add_logical_bytes(self, amount: int) -> None:
+        metrics = self.metrics
+        metrics.logical_current_bytes += amount
+        metrics.logical_peak_bytes = max(metrics.logical_peak_bytes, metrics.logical_current_bytes)
+
+    def _drop_logical_bytes(self, amount: int) -> None:
+        self.metrics.logical_current_bytes -= amount
+
     def _admit_block(self, block: EncodedBlock) -> None:
         record = self._blocks.get(block.content_id)
         if record is not None:
@@ -90,13 +149,20 @@ class ActivationPool:
             record.saved_refs += 1
             self.metrics.blocks_reused += 1
             return
-        projected = self.metrics.current_bytes + block.physical_bytes
+        block_bytes = block_buffer_bytes(block)
+        projected = self.metrics.resident_current_bytes + block_bytes
         if self.byte_limit is not None and projected > self.byte_limit:
             raise PoolStateError(f"pool byte limit {self.byte_limit} would be exceeded")
         self._blocks[block.content_id] = BlockRecord(block, saved_refs=1)
         self.metrics.blocks_created += 1
-        self.metrics.current_bytes = projected
-        self.metrics.peak_bytes = max(self.metrics.peak_bytes, projected)
+        self._add_resident_bytes(block_bytes)
+        self._add_logical_bytes(block.physical_bytes)
+
+    def _register_activation(self, saved: SavedActivation) -> None:
+        self._activations[saved.activation_id] = saved
+        self._microbatches.setdefault(saved.microbatch, set()).add(saved.activation_id)
+        self._add_resident_bytes(manifest_buffer_bytes(saved.encoded))
+        self.metrics.fallback_blocks += saved.fallback_blocks
 
     def save(self, tensor: Tensor, microbatch: str = "default") -> SavedActivation:
         evaluator = BudgetEvaluator(self.codec, self.policy)
@@ -119,9 +185,7 @@ class ActivationPool:
                     activation_id, encoded, microbatch, self.policy.version,
                     tuple(decisions), tensor.storage.generation,
                 )
-                self._activations[activation_id] = saved
-                self._microbatches.setdefault(microbatch, set()).add(activation_id)
-                self.metrics.fallback_blocks += saved.fallback_blocks
+                self._register_activation(saved)
                 return saved
             except Exception:
                 for block_id in admitted:
@@ -152,13 +216,19 @@ class ActivationPool:
                 tuple(record.block for record in records), saved.encoded.original_bytes,
                 saved.encoded.codec_version,
             )
+        charged = 0
         try:
             self._fault("before-decode")
             tensor = self.codec.decode_tensor(materialized)
-            self.metrics.decode_count += 1
+            charged = lease_buffer_bytes(tensor)
+            with self._lock:
+                self._add_transient_bytes(charged)
+                self.metrics.decode_count += 1
             yield tensor
         finally:
             with self._lock:
+                if charged:
+                    self._drop_transient_bytes(charged)
                 for record in records:
                     record.lease_refs -= 1
                     if record.lease_refs < 0:
@@ -177,7 +247,8 @@ class ActivationPool:
     def _maybe_reclaim(self, block_id: str) -> None:
         record = self._blocks.get(block_id)
         if record and record.saved_refs == 0 and record.lease_refs == 0:
-            self.metrics.current_bytes -= record.block.physical_bytes
+            self._drop_resident_bytes(block_buffer_bytes(record.block))
+            self._drop_logical_bytes(record.block.physical_bytes)
             self.metrics.blocks_reclaimed += 1
             del self._blocks[block_id]
 
@@ -187,6 +258,7 @@ class ActivationPool:
             if saved.released:
                 return False
             saved.released = True
+            self._drop_resident_bytes(manifest_buffer_bytes(saved.encoded))
             for block in saved.encoded.blocks:
                 self._drop_saved_ref(block.content_id)
             self._microbatches.get(saved.microbatch, set()).discard(activation_id)
@@ -202,6 +274,29 @@ class ActivationPool:
         with self._lock:
             return tuple(sorted(key for key, value in self._activations.items() if not value.released))
 
+    def recount(self) -> dict[str, int]:
+        """Recompute the byte ledgers from the live objects.
+
+        The incremental metrics must always agree with this recount: after a
+        rolled-back save or an abnormal lease exit, the current bytes return
+        to exactly these recomputable values.
+        """
+        with self._lock:
+            resident = sum(block_buffer_bytes(record.block) for record in self._blocks.values())
+            resident += sum(
+                manifest_buffer_bytes(saved.encoded)
+                for saved in self._activations.values()
+                if not saved.released
+            )
+            transient = sum(self._live_lease_buffers)
+            logical = sum(record.block.physical_bytes for record in self._blocks.values())
+            return {
+                "resident_current_bytes": resident,
+                "transient_current_bytes": transient,
+                "current_bytes": resident + transient,
+                "logical_current_bytes": logical,
+            }
+
     def audit(self) -> dict[str, object]:
         with self._lock:
             return {
@@ -209,6 +304,7 @@ class ActivationPool:
                 "stored_blocks": len(self._blocks),
                 "microbatches": {key: len(value) for key, value in sorted(self._microbatches.items()) if value},
                 "metrics": self.metrics.to_dict(),
+                "recount": self.recount(),
                 "references": {
                     key: {"saved": value.saved_refs, "leases": value.lease_refs}
                     for key, value in sorted(self._blocks.items())
